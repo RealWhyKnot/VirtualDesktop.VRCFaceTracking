@@ -21,13 +21,28 @@ namespace VirtualDesktop.FaceTracking
         #endregion
 
         #region Fields
+        private readonly string _bodyStateMapName;
+        private readonly string _bodyStateEventName;
         private MemoryMappedFile _mappedFile;
         private MemoryMappedViewAccessor _mappedView;
         private FaceState* _faceState;
+        private bool _pointerAcquired;
         private bool _eyeAvailable, _expressionAvailable;
         private EventWaitHandle _faceStateEvent;
         private bool? _isTracking = null;
         private long _eyeFollowingLostTicks;
+        #endregion
+
+        #region Constructors
+        public TrackingModule() : this(BodyStateMapName, BodyStateEventName)
+        {
+        }
+
+        protected TrackingModule(string bodyStateMapName, string bodyStateEventName)
+        {
+            _bodyStateMapName = bodyStateMapName;
+            _bodyStateEventName = bodyStateEventName;
+        }
         #endregion
 
         #region Properties
@@ -67,19 +82,23 @@ namespace VirtualDesktop.FaceTracking
 
             try
             {
+                ReleaseResources();
+
                 var size = Marshal.SizeOf<FaceState>();
-                _mappedFile = MemoryMappedFile.OpenExisting(BodyStateMapName, MemoryMappedFileRights.ReadWrite);
+                _mappedFile = MemoryMappedFile.OpenExisting(_bodyStateMapName, MemoryMappedFileRights.ReadWrite);
                 _mappedView = _mappedFile.CreateViewAccessor(0, size);
 
                 byte* ptr = null;
                 _mappedView.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+                _pointerAcquired = true;
                 _faceState = (FaceState*)ptr;
 
-                _faceStateEvent = EventWaitHandle.OpenExisting(BodyStateEventName);
+                _faceStateEvent = EventWaitHandle.OpenExisting(_bodyStateEventName);
             }
             catch
             {
-                Logger.LogError("[VirtualDesktop] Failed to open MemoryMappedFile. Make sure the Virtual Desktop Streamer (v1.30 or later) is running.");
+                ReleaseResources();
+                Logger?.LogError("[VirtualDesktop] Failed to open MemoryMappedFile. Make sure the Virtual Desktop Streamer (v1.30 or later) is running.");
                 return (false, false);
             }
 
@@ -109,30 +128,41 @@ namespace VirtualDesktop.FaceTracking
 
         public override void Teardown()
         {
-            if (_faceState != null)
-            {
-                _faceState = null;
-                if (_mappedView != null)
-                {
-                    _mappedView.Dispose();
-                    _mappedView = null;
-                }
-                if (_mappedFile != null)
-                {
-                    _mappedFile.Dispose();
-                    _mappedFile = null;
-                }
-            }
-            if (_faceStateEvent != null)
-            {
-                _faceStateEvent.Dispose();
-                _faceStateEvent = null;
-            }
+            ReleaseResources();
             _isTracking = null;
         }
         #endregion
 
         #region Methods
+        private void ReleaseResources()
+        {
+            _faceState = null;
+
+            if (_pointerAcquired)
+            {
+                _pointerAcquired = false;
+                _mappedView?.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+
+            if (_mappedView != null)
+            {
+                _mappedView.Dispose();
+                _mappedView = null;
+            }
+
+            if (_mappedFile != null)
+            {
+                _mappedFile.Dispose();
+                _mappedFile = null;
+            }
+
+            if (_faceStateEvent != null)
+            {
+                _faceStateEvent.Dispose();
+                _faceStateEvent = null;
+            }
+        }
+
         /// <summary>
         /// Credit https://github.com/regzo2/VRCFaceTracking-QuestProOpenXR for calculations on converting from OpenXR weigths to VRCFT shapes
         /// </summary>

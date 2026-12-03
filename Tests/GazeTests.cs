@@ -77,5 +77,80 @@ namespace VirtualDesktop.FaceTracking.Tests
             Assert.Equal(0, gaze.x, 0.0001);
             Assert.Equal(0, gaze.y, 0.0001);
         }
+
+        [Fact]
+        public void Cartesian_ReturnsZero_ForZeroQuaternion()
+        {
+            var gaze = new Quaternion(0, 0, 0, 0).Cartesian();
+
+            Assert.True(float.IsFinite(gaze.x));
+            Assert.True(float.IsFinite(gaze.y));
+            Assert.Equal(0, gaze.x);
+            Assert.Equal(0, gaze.y);
+        }
+
+        [Theory]
+        [InlineData(float.NaN, 0, 0, 1)]
+        [InlineData(0, float.NaN, 0, 1)]
+        [InlineData(0, 0, float.NaN, 1)]
+        [InlineData(0, 0, 0, float.NaN)]
+        [InlineData(float.PositiveInfinity, 0, 0, 1)]
+        [InlineData(0, float.NegativeInfinity, 0, 1)]
+        [InlineData(1e-25f, 1e-25f, 1e-25f, 1e-25f)]
+        [InlineData(float.Epsilon, 0, 0, 0)]
+        [InlineData(float.MaxValue, 0, 0, float.MaxValue)]
+        public void Cartesian_ReturnsFiniteValues_ForDegenerateInputs(float x, float y, float z, float w)
+        {
+            var gaze = new Quaternion(x, y, z, w).Cartesian();
+
+            Assert.True(float.IsFinite(gaze.x));
+            Assert.True(float.IsFinite(gaze.y));
+        }
+
+        [Theory]
+        [InlineData(90, 0)]
+        [InlineData(-90, 0)]
+        [InlineData(0, 90)]
+        [InlineData(0, -90)]
+        [InlineData(89.999999, 10)]
+        [InlineData(0, 180)]
+        public void Cartesian_ReturnsFiniteValues_AtSingularityAngles(double right, double up)
+        {
+            var gaze = Eye(right, up).Cartesian();
+
+            Assert.True(float.IsFinite(gaze.x));
+            Assert.True(float.IsFinite(gaze.y));
+        }
+
+        [Fact]
+        public void Cartesian_NeverProducesNonFiniteValues_AcrossRandomInputs()
+        {
+            var rng = new Random(42);
+            float[] edgeValues =
+            {
+                0f, -0f, 1f, -1f, 1e-20f, 1e-7f, 1e20f,
+                float.Epsilon, float.MaxValue, float.MinValue,
+                float.NaN, float.PositiveInfinity, float.NegativeInfinity
+            };
+
+            for (int i = 0; i < 1000; i++)
+            {
+                Quaternion q = i < 500
+                    ? new Quaternion(
+                        (float)(rng.NextDouble() * 2.0 - 1.0),
+                        (float)(rng.NextDouble() * 2.0 - 1.0),
+                        (float)(rng.NextDouble() * 2.0 - 1.0),
+                        (float)(rng.NextDouble() * 2.0 - 1.0))
+                    : new Quaternion(
+                        edgeValues[rng.Next(edgeValues.Length)],
+                        edgeValues[rng.Next(edgeValues.Length)],
+                        edgeValues[rng.Next(edgeValues.Length)],
+                        edgeValues[rng.Next(edgeValues.Length)]);
+
+                var gaze = q.Cartesian();
+                Assert.True(float.IsFinite(gaze.x));
+                Assert.True(float.IsFinite(gaze.y));
+            }
+        }
     }
 }
