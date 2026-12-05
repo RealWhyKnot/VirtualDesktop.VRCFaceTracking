@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+
+die() {
+  printf 'pre-push BLOCKED: %s\n' "$*" >&2
+  exit 1
+}
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "${repo_root}"
+
+echo "pre-push: repo checks..." >&2
+bash .github/lint/repo_checks.sh || die "repo checks failed."
+
+command -v dotnet >/dev/null 2>&1 || die "dotnet isn't installed, so the .NET checks can't run."
+
+echo "pre-push: Release build..." >&2
+dotnet build VirtualDesktop.FaceTracking.csproj -c Release -v q -nologo \
+  || die "the Release build failed."
+
+echo "pre-push: tests..." >&2
+dotnet test Tests/VirtualDesktop.FaceTracking.Tests.csproj -c Release -v q \
+  || die "tests failed."
+
+echo "pre-push: checks passed." >&2
