@@ -21,6 +21,7 @@ namespace VirtualDesktop.FaceTracking
         #endregion
 
         #region Fields
+        private readonly object _resourceLock = new object();
         private readonly string _bodyStateMapName;
         private readonly string _bodyStateEventName;
         private MemoryMappedFile _mappedFile;
@@ -80,61 +81,114 @@ namespace VirtualDesktop.FaceTracking
                 ModuleInformation.StaticImages = new List<Stream> { stream };
             }
 
-            try
+            lock (_resourceLock)
             {
-                ReleaseResources();
+                try
+                {
+                    ReleaseResourcesLocked();
 
-                var size = Marshal.SizeOf<FaceState>();
-                _mappedFile = MemoryMappedFile.OpenExisting(_bodyStateMapName, MemoryMappedFileRights.ReadWrite);
-                _mappedView = _mappedFile.CreateViewAccessor(0, size);
+                    var size = Marshal.SizeOf<FaceState>();
+                    _mappedFile = MemoryMappedFile.OpenExisting(_bodyStateMapName, MemoryMappedFileRights.ReadWrite);
+                    _mappedView = _mappedFile.CreateViewAccessor(0, size);
 
-                byte* ptr = null;
-                _mappedView.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
-                _pointerAcquired = true;
-                _faceState = (FaceState*)ptr;
+                    byte* ptr = null;
+                    _mappedView.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+                    _pointerAcquired = true;
+                    _faceState = (FaceState*)ptr;
 
-                _faceStateEvent = EventWaitHandle.OpenExisting(_bodyStateEventName);
+                    _faceStateEvent = EventWaitHandle.OpenExisting(_bodyStateEventName);
+                }
+                catch
+                {
+                    ReleaseResourcesLocked();
+                    Logger?.LogError("[VirtualDesktop] Failed to open MemoryMappedFile. Make sure the Virtual Desktop Streamer (v1.30 or later) is running.");
+                    return (false, false);
+                }
+
+                (_eyeAvailable, _expressionAvailable) = (eyeAvailable, expressionAvailable);
+                return (_eyeAvailable, _expressionAvailable);
             }
-            catch
-            {
-                ReleaseResources();
-                Logger?.LogError("[VirtualDesktop] Failed to open MemoryMappedFile. Make sure the Virtual Desktop Streamer (v1.30 or later) is running.");
-                return (false, false);
-            }
-
-            (_eyeAvailable, _expressionAvailable) = (eyeAvailable, expressionAvailable);
-            return (_eyeAvailable, _expressionAvailable);
         }
 
         public override void Update()
         {
-            if (Status == ModuleState.Active)
+            if (Status != ModuleState.Active)
             {
-                if (_faceStateEvent.WaitOne(50))
+                Thread.Sleep(10);
+                return;
+            }
+
+            EventWaitHandle faceStateEvent;
+            lock (_resourceLock)
+            {
+                faceStateEvent = _faceStateEvent;
+            }
+
+            if (faceStateEvent == null)
+            {
+                Thread.Sleep(10);
+                return;
+            }
+
+            bool signaled;
+            try
+            {
+                signaled = faceStateEvent.WaitOne(50);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            FaceState snapshot;
+            bool hasState;
+            bool eyeAvailable;
+            bool expressionAvailable;
+            lock (_resourceLock)
+            {
+                if (_faceState != null)
                 {
-                    UpdateTracking();
+                    snapshot = *_faceState;
+                    hasState = true;
+                    eyeAvailable = _eyeAvailable;
+                    expressionAvailable = _expressionAvailable;
                 }
                 else
                 {
-                    var faceState = _faceState;
-                    IsTracking = faceState != null && (faceState->LeftEyeIsValid || faceState->RightEyeIsValid || faceState->IsEyeFollowingBlendshapesValid || (faceState->FaceFlags & 0b0001) != 0);
+                    snapshot = default;
+                    hasState = false;
+                    eyeAvailable = false;
+                    expressionAvailable = false;
                 }
+            }
+
+            if (!hasState)
+            {
+                return;
+            }
+
+            if (signaled)
+            {
+                UpdateTracking(ref snapshot, eyeAvailable, expressionAvailable);
             }
             else
             {
-                Thread.Sleep(10);
+                IsTracking = snapshot.LeftEyeIsValid || snapshot.RightEyeIsValid || snapshot.IsEyeFollowingBlendshapesValid || (snapshot.FaceFlags & 0b0001) != 0;
             }
         }
 
         public override void Teardown()
         {
-            ReleaseResources();
-            _isTracking = null;
+            lock (_resourceLock)
+            {
+                ReleaseResourcesLocked();
+                _isTracking = null;
+            }
         }
         #endregion
 
         #region Methods
-        private void ReleaseResources()
+        private void ReleaseResourcesLocked()
         {
             _faceState = null;
 
@@ -166,33 +220,31 @@ namespace VirtualDesktop.FaceTracking
         /// <summary>
         /// Credit https://github.com/regzo2/VRCFaceTracking-QuestProOpenXR for calculations on converting from OpenXR weigths to VRCFT shapes
         /// </summary>
-        private void UpdateTracking()
+        private void UpdateTracking(ref FaceState faceState, bool eyeAvailable, bool expressionAvailable)
         {
             var isTracking = false;
 
-            var faceState = _faceState;
-            if (faceState != null)
+            fixed (float* expressions = faceState.ExpressionWeights)
             {
-                var expressions = faceState->ExpressionWeights;
-                TrackEyeFollowing(faceState->IsEyeFollowingBlendshapesValid, (faceState->FaceFlags & 0b0001) != 0);
+                TrackEyeFollowing(faceState.IsEyeFollowingBlendshapesValid, (faceState.FaceFlags & 0b0001) != 0);
 
-                if (_eyeAvailable && (faceState->LeftEyeIsValid || faceState->RightEyeIsValid))
-                {                    
-                    var leftEyePose = faceState->LeftEyePose;
-                    var rightEyePose = faceState->RightEyePose;
+                if (eyeAvailable && (faceState.LeftEyeIsValid || faceState.RightEyeIsValid))
+                {
+                    var leftEyePose = faceState.LeftEyePose;
+                    var rightEyePose = faceState.RightEyePose;
                     UpdateEyeData(UnifiedTracking.Data.Eye, leftEyePose.Orientation, rightEyePose.Orientation);
                     isTracking = true;
                 }
 
-                if (_eyeAvailable && ((faceState->FaceFlags & 0b0001) != 0 || faceState->IsEyeFollowingBlendshapesValid))
+                if (eyeAvailable && ((faceState.FaceFlags & 0b0001) != 0 || faceState.IsEyeFollowingBlendshapesValid))
                 {
                     UpdateEyeExpressions(UnifiedTracking.Data.Eye, UnifiedTracking.Data.Shapes, expressions);
                     isTracking = true;
                 }
 
-                if (_expressionAvailable && (faceState->FaceFlags & 0b0001) != 0)
+                if (expressionAvailable && (faceState.FaceFlags & 0b0001) != 0)
                 {
-                    UpdateMouthExpressions(UnifiedTracking.Data.Shapes, expressions, faceState->FaceFlags);
+                    UpdateMouthExpressions(UnifiedTracking.Data.Shapes, expressions, faceState.FaceFlags);
                     isTracking = true;
                 }
             }
@@ -332,8 +384,8 @@ namespace VirtualDesktop.FaceTracking
             unifiedExpressions[(int)UnifiedExpressions.LipFunnelLowerLeft].Weight = expressions[(int)Expressions.LipFunnelerLb];
             unifiedExpressions[(int)UnifiedExpressions.LipFunnelLowerRight].Weight = expressions[(int)Expressions.LipFunnelerRb];
 
-            unifiedExpressions[(int)UnifiedExpressions.LipSuckUpperLeft].Weight = Math.Min(1f - (float)Math.Pow(expressions[(int)Expressions.UpperLipRaiserL], 1f / 6f), expressions[(int)Expressions.LipSuckLt]);
-            unifiedExpressions[(int)UnifiedExpressions.LipSuckUpperRight].Weight = Math.Min(1f - (float)Math.Pow(expressions[(int)Expressions.UpperLipRaiserR], 1f / 6f), expressions[(int)Expressions.LipSuckRt]);
+            unifiedExpressions[(int)UnifiedExpressions.LipSuckUpperLeft].Weight = SafeUpperLipSuck(expressions[(int)Expressions.UpperLipRaiserL], expressions[(int)Expressions.LipSuckLt]);
+            unifiedExpressions[(int)UnifiedExpressions.LipSuckUpperRight].Weight = SafeUpperLipSuck(expressions[(int)Expressions.UpperLipRaiserR], expressions[(int)Expressions.LipSuckRt]);
             unifiedExpressions[(int)UnifiedExpressions.LipSuckLowerLeft].Weight = expressions[(int)Expressions.LipSuckLb];
             unifiedExpressions[(int)UnifiedExpressions.LipSuckLowerRight].Weight = expressions[(int)Expressions.LipSuckRb];
 
@@ -364,6 +416,13 @@ namespace VirtualDesktop.FaceTracking
                 unifiedExpressions[(int)UnifiedExpressions.TongueOut].Weight = expressions[(int)Expressions.TongueOut];
                 unifiedExpressions[(int)UnifiedExpressions.TongueCurlUp].Weight = expressions[(int)Expressions.TongueTipAlveolar];
             }
+        }
+
+        private static float SafeUpperLipSuck(float upperLipRaiser, float lipSuck)
+        {
+            var clampedRaiser = float.IsFinite(upperLipRaiser) ? Math.Clamp(upperLipRaiser, 0f, 1f) : 0f;
+            var safeLipSuck = float.IsFinite(lipSuck) ? lipSuck : 0f;
+            return Math.Min(1f - (float)Math.Pow(clampedRaiser, 1f / 6f), safeLipSuck);
         }
         #endregion
     }
